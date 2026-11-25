@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 
+from app.llm.client import UNCAPPED
+
 
 @dataclass(frozen=True, slots=True)
 class Depth:
@@ -43,6 +45,16 @@ class Depth:
     wall_clock_s: float
     max_llm_calls: int
     answer_tokens: int
+    # Whether a remote model thinks in this preset at all. Off, it writes
+    # straight away: a lookup or a ten-source answer gains little from a
+    # scratchpad and pays for it in seconds and tokens. Local models are left
+    # to the deployment-wide allowance either way (`orchestrator._apply`).
+    thinks: bool = False
+    # Thinking room for the writer, on top of `answer_tokens`. None takes the
+    # run's default. UNCAPPED lets it think as long as it likes, which is what a
+    # twenty-source synthesis wants: a fixed allowance is a guess at how hard
+    # the question is, and a model that guesses differently writes nothing.
+    reasoning_tokens: int | None = None
 
     # One evidence-informed second look, for the presets that have no plan.
     # Every query in a run is written *before* anything has been retrieved, so a
@@ -111,7 +123,12 @@ DEEP = Depth(
     max_rounds=1,
     wall_clock_s=720.0,
     max_llm_calls=46,
-    answer_tokens=4000,
+    # A report over 28 sources and five sub-questions, sized so it rarely needs
+    # a continuation. `orchestrator._fit_to_window` cuts it down for a small
+    # local model.
+    answer_tokens=8000,
+    thinks=True,
+    reasoning_tokens=UNCAPPED,
 )
 
 # Never spent. `agent/route.plan()` resolves AUTO into one of the presets before

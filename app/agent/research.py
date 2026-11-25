@@ -489,6 +489,13 @@ async def rank(
     )
 
 
+def _writer_thinking(ctx: RunContext) -> int | None:
+    """The writer's thinking room: the preset's, except on a local model, which
+    keeps the deployment-wide allowance. Its window is small, and uncapped
+    thinking would eat the room the answer and the evidence need."""
+    return None if ctx.llm.is_local else ctx.depth.reasoning_tokens
+
+
 async def write_answer(
     ctx: RunContext,
     messages: list[dict[str, Any]],
@@ -518,7 +525,7 @@ async def write_answer(
     # The pictures go on the question here, on every path that writes an
     # answer, rather than in each of the prompts that build one.
     messages = prompts.with_images(messages, ctx.images, earlier=ctx.images_earlier)
-    stream = ctx.llm.stream(messages, max_tokens=max_tokens)
+    stream = ctx.llm.stream(messages, max_tokens=max_tokens, reasoning_tokens=_writer_thinking(ctx))
     ctx.budget.spend_llm()
     held = asyncio.ensure_future(hold) if hold is not None else None
     waiting: list[Delta] = []
@@ -621,6 +628,7 @@ async def _finish_truncated(
             stream = ctx.llm.stream(
                 prompts.continuation(messages, buffer.text),
                 max_tokens=ctx.depth.answer_tokens,
+                reasoning_tokens=_writer_thinking(ctx),
             )
             async for delta in stream:
                 if delta.content:

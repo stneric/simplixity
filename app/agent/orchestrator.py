@@ -582,6 +582,12 @@ def _apply(ctx: RunContext, route: Route) -> None:
     it exactly once before spending anything against the new preset."""
     ctx.depth = route.depth
     ctx.budget.depth = route.depth
+    # Thinking only where it pays: in a deep run, and on a local model, whose
+    # tokens cost nothing and whose switch is not always honoured. Elsewhere a
+    # remote model is asked to answer straight away.
+    for model in (ctx.llm, ctx.judge):
+        if model is not None:
+            model.thinking = None if route.depth.thinks or model.is_local else 0
     ctx.sources.set_limit(route.depth.max_sources)
     ctx.shape = route.shape
     ctx.facets = route.facets

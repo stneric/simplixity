@@ -98,7 +98,7 @@ class FakeLLM:
             return schema()
         raise AssertionError(f"unexpected schema {schema}")
 
-    async def stream(self, messages, *, max_tokens=None, temperature=0.3):
+    async def stream(self, messages, *, max_tokens=None, temperature=0.3, reasoning_tokens=None):
         self.calls.append("stream")
         if self.fail:
             raise self.fail
@@ -546,7 +546,7 @@ async def test_an_answer_cut_off_at_the_ceiling_is_continued(redis, wired, monke
     parts = ["The answer runs to the ceiling and stops mid-", "sentence, then finishes properly."]
     streams: list[int] = []
 
-    async def stream(self, messages, *, max_tokens=None, temperature=0.3):
+    async def stream(self, messages, *, max_tokens=None, temperature=0.3, reasoning_tokens=None):
         index = len(streams)
         streams.append(index)
         for word in parts[min(index, len(parts) - 1)].split(" "):
@@ -572,7 +572,7 @@ async def test_an_answer_that_stays_truncated_says_so(redis, wired, monkeypatch)
     reader is told rather than left with a sentence that stops."""
     calls: list[int] = []
 
-    async def stream(self, messages, *, max_tokens=None, temperature=0.3):
+    async def stream(self, messages, *, max_tokens=None, temperature=0.3, reasoning_tokens=None):
         calls.append(1)
         yield Delta(content="Endless prose that never concludes ")
         self.last_finish_reason = "length"

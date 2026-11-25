@@ -455,9 +455,12 @@ async def test_a_model_that_ran_out_of_room_to_think_is_given_more(monkeypatch):
     thought straight through the ceiling and the sub-question failed. "Raise the
     limit" is advice this can take itself, once."""
     ceilings: list[int] = []
+    switches: list[dict | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        ceilings.append(json.loads(request.content)["max_tokens"])
+        body = json.loads(request.content)
+        ceilings.append(body["max_tokens"])
+        switches.append(body.get("reasoning"))
         return httpx.Response(
             200,
             text='data: {"choices":[{"delta":{"reasoning":"still thinking…"},'
@@ -475,9 +478,68 @@ async def test_a_model_that_ran_out_of_room_to_think_is_given_more(monkeypatch):
     with pytest.raises(llm.LLMError, match="reasoning"):
         [d async for d in llm.LLM("some/model", "openrouter").stream([], max_tokens=400)]
 
-    # Once at the normal ceiling, once with four times the room, and then it
-    # stops, because a third attempt would spend the same tokens again.
-    assert ceilings == [1424, 400 + 4096]
+    # Once at the normal ceiling, once with four times the room, once with the
+    # thinking switched off, and then it stops: a fourth would spend the same
+    # tokens to reach the same place.
+    assert ceilings == [1424, 400 + 4096, 400]
+    assert switches == [{"max_tokens": 1024}, {"max_tokens": 4096}, {"enabled": False}]
+
+
+async def test_a_model_that_thinks_through_any_room_answers_with_thinking_off(monkeypatch):
+    """Gemini Flash under `openrouter/auto` thought through 8096 tokens of a deep
+    report and wrote nothing. Without a scratchpad it writes the report."""
+    seen: list[dict | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body.get("reasoning"))
+        if body.get("reasoning") == {"enabled": False}:
+            text = 'data: {"choices":[{"delta":{"content":"The report."}}]}\ndata: [DONE]\n'
+        else:
+            text = (
+                'data: {"choices":[{"delta":{"reasoning":"hmm…"},'
+                '"finish_reason":"length"}]}\ndata: [DONE]\n'
+            )
+        return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(
+        llm.net, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    monkeypatch.setattr(llm, "_MUST_REASON", set())
+    monkeypatch.setattr(llm.settings, "reasoning_max_tokens", 1024)
+    monkeypatch.setattr(llm.settings, "llm_max_retries", 0)
+
+    model = llm.LLM("some/model", "openrouter")
+    deltas = [d async for d in model.stream([], max_tokens=4000, reasoning_tokens=2048)]
+    assert "".join(d.content for d in deltas) == "The report."
+    assert seen == [{"max_tokens": 2048}, {"max_tokens": 8192}, {"enabled": False}]
+
+
+async def test_an_endpoint_that_must_think_reports_the_thinking_failure(monkeypatch):
+    """A 400 "reasoning is mandatory" on the last attempt is not the news; the
+    model filling its ceiling is."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if json.loads(request.content).get("reasoning") == {"enabled": False}:
+            return httpx.Response(
+                400, json={"error": {"message": "Reasoning is mandatory for this endpoint"}}
+            )
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"reasoning":"hmm…"},'
+            '"finish_reason":"length"}]}\ndata: [DONE]\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(
+        llm.net, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    monkeypatch.setattr(llm, "_MUST_REASON", set())
+    monkeypatch.setattr(llm.settings, "reasoning_max_tokens", 1024)
+
+    with pytest.raises(llm.LLMError, match="spent its whole"):
+        [d async for d in llm.LLM("some/model", "openrouter").stream([], max_tokens=400)]
+    assert ("openrouter", "some/model") in llm._MUST_REASON
 
 
 async def test_a_model_that_only_ever_thinks_is_not_retried_forever(monkeypatch):
@@ -695,3 +757,69 @@ def test_groq_without_a_key_fails_loud_and_early(monkeypatch):
     monkeypatch.setattr(llm.settings, "groq_api_key", None)
     with pytest.raises(llm.LLMConfigError, match="GROQ_API_KEY"):
         llm.provider_headers("groq")
+
+
+def test_an_uncapped_call_sends_headroom_and_no_cap(monkeypatch):
+    """Deep reports think as long as they like. Headroom on the ceiling stays,
+    or OpenRouter reserves the model's whole output window against the balance."""
+    monkeypatch.setattr(llm.settings, "reasoning_max_tokens", 1024)
+    payload = llm.LLM("m", "openrouter")._payload(
+        [], stream=True, temperature=0.3, max_tokens=8000, reasoning_tokens=llm.UNCAPPED
+    )
+    assert payload["max_tokens"] == 8000 + llm._UNCAPPED_ROOM
+    assert "reasoning" not in payload
+
+
+async def test_a_client_told_not_to_think_says_so_on_every_call(monkeypatch):
+    monkeypatch.setattr(llm.settings, "reasoning_max_tokens", 1024)
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: [DONE]\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(
+        llm.net, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    monkeypatch.setattr(llm, "_MUST_REASON", set())
+    model = llm.LLM("m", "openrouter")
+    model.thinking = 0
+    [d async for d in model.stream([], max_tokens=500)]
+    assert sent[0]["reasoning"] == {"enabled": False} and sent[0]["max_tokens"] == 500
+
+
+async def test_a_stream_told_not_to_think_by_a_model_that_must_gets_room(monkeypatch):
+    """ "Reasoning is mandatory" on a call that asked for none is not a failure
+    to report: the model answers with the minimum room, and later calls start
+    there."""
+    monkeypatch.setattr(llm.settings, "reasoning_max_tokens", 1024)
+    seen: list[dict | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body.get("reasoning"))
+        if body.get("reasoning") == {"enabled": False}:
+            return httpx.Response(
+                400, json={"error": {"message": "Reasoning is mandatory for this endpoint"}}
+            )
+        return httpx.Response(
+            200,
+            text='data: {"choices":[{"delta":{"content":"ok"}}]}\ndata: [DONE]\n',
+            headers={"content-type": "text/event-stream"},
+        )
+
+    monkeypatch.setattr(
+        llm.net, "client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    monkeypatch.setattr(llm, "_MUST_REASON", set())
+    model = llm.LLM("m", "openrouter")
+    out = [d async for d in model.stream([], max_tokens=500, reasoning_tokens=0)]
+    assert "".join(d.content for d in out) == "ok"
+    assert seen == [{"enabled": False}, {"max_tokens": 1024}]
+
+    [d async for d in model.stream([], max_tokens=500, reasoning_tokens=0)]
+    assert seen[2] == {"max_tokens": 1024}

@@ -70,6 +70,13 @@ _MUST_REASON: set[tuple[str, str]] = set()
 # the smallest thinking budget some Gemini endpoints accept.
 _FORCED_REASONING = 512
 
+# `reasoning_tokens=UNCAPPED`: think as long as it likes. No `reasoning` cap is
+# sent, only headroom on the ceiling. Some headroom has to be there: a call with
+# no `max_tokens` has OpenRouter reserve the model's whole output window against
+# the balance, and a low balance turns that into a refused request.
+UNCAPPED = -1
+_UNCAPPED_ROOM = 32_768
+
 # What a provider says when it refuses the switch. Matched on the provider's
 # message only, so a model named "…-reasoner" does not count as a refusal.
 _REASONING_REFUSAL = re.compile(r"reasoning|thinking", re.IGNORECASE)
@@ -236,6 +243,10 @@ class LLM:
         self.last_finish_reason = ""
         # One client per run, so this is the run's bill.
         self.usage = Usage()
+        # What a call that names no `reasoning_tokens` gets. None is the
+        # deployment-wide allowance; a run sets 0 to keep a remote model from
+        # thinking where it does not need to (`orchestrator._apply`).
+        self.thinking: int | None = None
 
     # ------------------------------------------------------------- transport
 
@@ -277,8 +288,14 @@ class LLM:
             # the same install answers normally all morning and then does not.
             #
             # So the thinking gets its own room on top, and is capped there.
-            budget = _reasoning_budget() if reasoning_tokens is None else max(reasoning_tokens, 0)
-            payload["max_tokens"] = max_tokens + budget
+            if reasoning_tokens == UNCAPPED:
+                payload["max_tokens"] = max_tokens + _UNCAPPED_ROOM
+                budget = 0
+            else:
+                budget = (
+                    _reasoning_budget() if reasoning_tokens is None else max(reasoning_tokens, 0)
+                )
+                payload["max_tokens"] = max_tokens + budget
             if budget and self.provider == OPENROUTER:
                 # Ignored by models that do not reason, converted to an effort
                 # level by those that only understand one. Only OpenRouter is
@@ -330,6 +347,8 @@ class LLM:
         more with room to think (`_MUST_REASON`).
         """
         key = (self.provider, self.model)
+        if reasoning_tokens is None:
+            reasoning_tokens = self.thinking
         if reasoning_tokens == 0 and key in _MUST_REASON:
             reasoning_tokens = _forced_reasoning()
         payload = self._payload(
@@ -422,6 +441,7 @@ class LLM:
         *,
         temperature: float = 0.3,
         max_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
     ) -> AsyncIterator[Delta]:
         """Yield deltas as they arrive.
 
@@ -429,31 +449,53 @@ class LLM:
         UI a retry would duplicate it, so from that point a failure is a failure.
 
         A stream that ends having yielded no content at all is treated as a
-        failed attempt, not a successful empty answer. It used to `return`
-        cleanly, which is how a provider that dropped the connection after one
-        chunk reached the reader as "The model returned an empty answer", with
-        no retry, no log line and nothing to act on.
+        failed attempt, not a successful empty answer: a provider that dropped
+        the connection after one chunk would otherwise reach the reader as "The
+        model returned an empty answer", with no retry and nothing to act on.
 
-        A model that thought until it ran out of room is retried *once with more
-        room*, because "raise the limit" is advice this can act on itself. Not
-        every model honours a reasoning cap: the field is documented for
-        Gemini, Anthropic and Qwen, and a DeepSeek asked for 400 tokens of
-        findings will happily think through 600. So the cap alone is not
-        enough to keep a sub-question from failing.
+        `reasoning_tokens` is the thinking room on top of `max_tokens`; None
+        takes the deployment-wide allowance. A call that writes a long report
+        wants more than one that writes a findings note.
+
+        A model that thought until it ran out of room gets two more chances,
+        neither of which counts against the retry budget, because neither is a
+        provider failure. First four times the room, since not every model
+        honours a reasoning cap (the field is documented for Gemini, Anthropic
+        and Qwen, and a DeepSeek asked for 400 tokens of findings will happily
+        think through 600). Then, if it filled even that, once with thinking
+        switched off: an answer written without a scratchpad beats no answer,
+        and a model that thinks through 8000 tokens of ceiling is not going to
+        stop at 16000.
         """
-        allowance = _reasoning_budget()
+        key = (self.provider, self.model)
+        if reasoning_tokens is None:
+            reasoning_tokens = self.thinking
+        if reasoning_tokens == UNCAPPED:
+            allowance = UNCAPPED
+        elif reasoning_tokens is None:
+            allowance = _reasoning_budget()
+        else:
+            allowance = max(reasoning_tokens, 0)
+        # A caller that asked for no thinking from a model known to need it.
+        if allowance == 0 and reasoning_tokens == 0 and key in _MUST_REASON:
+            allowance = _forced_reasoning()
+        asked_off = allowance == 0 and reasoning_tokens == 0
         last: Exception | None = None
-        widened = False
+        # Nothing to widen past "as long as it likes".
+        widened = allowance == UNCAPPED
+        thinking_off = False
+        failures = 0
 
-        for attempt in range(settings.llm_max_retries + 1):
+        while True:
             produced = False
             trace = StreamTrace()
+            sent_room = 0 if thinking_off else allowance
             payload = self._payload(
                 messages,
                 stream=True,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                reasoning_tokens=allowance,
+                reasoning_tokens=sent_room,
             )
             try:
                 async with (
@@ -477,10 +519,22 @@ class LLM:
             except (httpx.HTTPError, LLMError) as exc:
                 if produced:
                     raise LLMError(f"The answer stream broke: {_brief(exc)}") from exc
+                detail = str(exc).removeprefix(f"{self.model}:")
+                if (thinking_off or asked_off) and _REASONING_REFUSAL.search(detail):
+                    # The endpoint will not answer without thinking.
+                    _MUST_REASON.add(key)
+                    if thinking_off:
+                        # Nothing left to try; the error that matters is the
+                        # one before.
+                        raise (last or LLMError(_brief(exc))) from exc
+                    asked_off = False
+                    allowance = _forced_reasoning()
+                    log.info(
+                        "%s cannot have its reasoning switched off, retrying with room", self.model
+                    )
+                    continue
                 last = exc if isinstance(exc, LLMError) else LLMError(_brief(exc))
-                log.warning(
-                    "stream attempt %d failed for %s: %s", attempt + 1, self.model, _brief(exc)
-                )
+                log.warning("stream attempt failed for %s: %s", self.model, _brief(exc))
             else:
                 self.last_finish_reason = trace.finish_reason
                 if produced:
@@ -488,34 +542,53 @@ class LLM:
                 # The ceiling that actually went out, not the answer budget the
                 # caller asked for: "spent its whole 400-token budget" reads as
                 # a bug in the caller when the request said 1424.
+                ceiling = payload.get("max_tokens")
                 empty = _empty_stream_error(
-                    self.model, trace, (max_tokens + allowance) if max_tokens else None
+                    self.model, trace, ceiling, thinking_off=thinking_off or asked_off
                 )
                 log.warning(
-                    "stream attempt %d for %s produced nothing: %s (reasoning=%d chars)",
-                    attempt + 1,
+                    "stream attempt for %s produced nothing: %s (reasoning=%d chars)",
                     self.model,
                     _brief(empty),
                     trace.reasoning_chars,
                 )
                 if trace.reasoning_chars:
-                    if widened or not max_tokens or allowance <= 0:
-                        # Already given the bigger ceiling, or there is no
-                        # ceiling to widen. Raised rather than retried: the
-                        # outcome is deterministic and another attempt would
-                        # spend the same tokens to reach the same place.
-                        raise empty
-                    widened = True
-                    allowance *= _WIDENED_REASONING
-                    # Kept in case this was the last attempt: `continue` would
-                    # otherwise fall out of the loop with nothing to report.
                     last = empty
-                    log.info("retrying %s with %d tokens of reasoning room", self.model, allowance)
-                    continue  # straight away: nothing is overloaded, it is thinking
+                    if not max_tokens:
+                        # No ceiling, so nothing to widen and nothing to cut.
+                        raise empty
+                    if asked_off:
+                        # Told not to think and thought anyway: give it the
+                        # room it evidently insists on, and remember that.
+                        _MUST_REASON.add(key)
+                        asked_off = False
+                        allowance = _forced_reasoning()
+                        log.info("%s thought instead of answering, retrying with room", self.model)
+                        continue
+                    if not widened and allowance > 0:
+                        widened = True
+                        allowance *= _WIDENED_REASONING
+                        log.info(
+                            "retrying %s with %d tokens of reasoning room", self.model, allowance
+                        )
+                        continue  # straight away: nothing is overloaded, it is thinking
+                    if not thinking_off and key not in _MUST_REASON and self._can_stop_thinking:
+                        thinking_off = True
+                        log.info("retrying %s with its thinking switched off", self.model)
+                        continue
+                    # Deterministic from here: another attempt would spend
+                    # the same tokens to reach the same place.
+                    raise empty
                 last = empty
-            if attempt < settings.llm_max_retries:
-                await asyncio.sleep(_backoff(attempt))
-        raise last or LLMError(f"{self.model} produced no output")
+            failures += 1
+            if failures > settings.llm_max_retries:
+                raise last or LLMError(f"{self.model} produced no output")
+            await asyncio.sleep(_backoff(failures - 1))
+
+    @property
+    def _can_stop_thinking(self) -> bool:
+        """Whether `_payload` has a switch to send for `reasoning_tokens=0`."""
+        return self.provider in (OPENROUTER, OLLAMA)
 
     # ------------------------------------------------------------- structured
 
@@ -776,7 +849,9 @@ def _forced_reasoning() -> int:
 _WIDENED_REASONING = 4
 
 
-def _empty_stream_error(model: str, trace: StreamTrace, max_tokens: int | None) -> LLMError:
+def _empty_stream_error(
+    model: str, trace: StreamTrace, max_tokens: int | None, *, thinking_off: bool = False
+) -> LLMError:
     """Why a well-formed stream contained no answer.
 
     The two cases need different words because they need different fixes. A
@@ -791,9 +866,14 @@ def _empty_stream_error(model: str, trace: StreamTrace, max_tokens: int | None) 
     where = f" (finish_reason: {trace.finish_reason})" if trace.finish_reason else ""
     if trace.reasoning_chars:
         limit = f"{max_tokens}-token" if max_tokens else "output"
+        if thinking_off:
+            return LLMError(
+                f"{ran} kept thinking with its reasoning switched off and never began "
+                f"the answer{where}. Pick a model that thinks less"
+            )
         return LLMError(
             f"{ran} spent its whole {limit} budget on reasoning and never began the "
-            f"answer{where}. Raise the limit or pick a model that thinks less"
+            f"answer{where}. Raise REASONING_MAX_TOKENS or pick a model that thinks less"
         )
     return LLMError(f"{ran} returned an empty stream{where}")
 

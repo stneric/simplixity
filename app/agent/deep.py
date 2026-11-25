@@ -33,7 +33,9 @@ log = logging.getLogger(__name__)
 # Evidence per sub-question. Enough to answer one facet; small enough that five
 # of them in parallel do not cost more than the report itself.
 PASSAGES_PER_SUB_QUESTION = 6
-FINDINGS_TOKENS = 400
+# A findings note is the only thing the report sees of a sub-question, so
+# what does not fit here is lost to the report.
+FINDINGS_TOKENS = 800
 # Ceilings for the two structured calls. Without one OpenRouter reserves the
 # model's whole output window against the balance and can refuse the call, see
 # `LLM.structured`. A plan is a handful of question-and-query pairs; a gap check
