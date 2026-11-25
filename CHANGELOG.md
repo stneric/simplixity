@@ -5,6 +5,18 @@ All notable changes are listed here. The project follows
 include breaking changes, which are called out.
 
 ## Unreleased
+
+## 0.4.0 (2026-11-25)
+- A model that thinks through its whole token ceiling, even after being given
+  four times the room, is asked once more with its thinking switched off,
+  instead of failing the answer with "spent its whole budget on reasoning".
+- Remote models no longer think outside deep research: quick, balanced and
+  simple answers are written straight away. A model whose endpoint insists on
+  thinking gets the minimum room instead. Local models keep the
+  `REASONING_MAX_TOKENS` allowance.
+- Deep research writes its report with no cap on thinking (32k tokens of
+  headroom on the ceiling), a longer report budget (8000 tokens instead of
+  4000), and findings notes of up to 800 tokens instead of 400.
 - An earlier answer reused as a project source no longer carries its own
   direct-quotation citations (`[3 quote: "…"]`) into the new answer, where the
   number would have pointed at a different source.
