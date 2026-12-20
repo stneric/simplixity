@@ -247,6 +247,10 @@ class LLM:
         # deployment-wide allowance; a run sets 0 to keep a remote model from
         # thinking where it does not need to (`orchestrator._apply`).
         self.thinking: int | None = None
+        # Local addition: how long Ollama keeps this model after a call. None
+        # leaves it to OLLAMA_KEEP_ALIVE (here: forever). Set on the judge so the
+        # writer model leaves the small GPU again once the check is done.
+        self.keep_alive: str | int | None = None
 
     # ------------------------------------------------------------- transport
 
@@ -309,12 +313,15 @@ class LLM:
                 # the deployment-wide off switch (`reasoning_max_tokens = 0`)
                 # deliberately sends no field at all, so this cannot ride on it.
                 payload["reasoning"] = {"enabled": False}
-            elif reasoning_tokens == 0 and self.provider == OLLAMA:
+            elif reasoning_tokens == 0 and self.provider in (OLLAMA, LMSTUDIO):
+                # LMSTUDIO here points at an Ollama on pve2 (local setup).
                 # Ollama's OpenAI endpoint turns thinking off with this, and
                 # takes it from models that never think (checked against 0.24).
                 # Without it Qwen3.5 thinks through a 24-token title ceiling and
                 # answers with nothing.
                 payload["reasoning_effort"] = "none"
+        if self.keep_alive is not None and self.provider == OLLAMA:
+            payload["keep_alive"] = self.keep_alive
         if response_format:
             payload["response_format"] = response_format
         if stream and self.provider != LMSTUDIO:
@@ -980,3 +987,24 @@ def _harden(schema: dict[str, Any]) -> dict[str, Any]:
             if isinstance(value, dict):
                 _harden(value)
     return schema
+
+
+async def ollama_make_room(keep: str) -> None:
+    """Local addition: unload every model in the local Ollama except `keep`.
+
+    The VM's GPU (6 GB) and RAM (5 GB) cannot hold router, title, embedding
+    and the judge at once; without this the judge spills onto the CPU and the
+    VM swaps. The unloaded models come back on their next call. Never raises:
+    a failed unload only costs speed."""
+    base = settings.ollama_base_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{base}/api/ps")
+            resp.raise_for_status()
+            for entry in resp.json().get("models", []):
+                name = entry.get("name") or entry.get("model")
+                if name and name != keep:
+                    await client.post(f"{base}/api/generate", json={"model": name, "keep_alive": 0})
+                    log.info("unloaded %s to make room for %s", name, keep)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not make room for %s in Ollama: %s", keep, exc)

@@ -38,6 +38,8 @@ from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
 
+from app.llm.client import OLLAMA, ollama_make_room
+
 from app.agent import blocks, prompts
 from app.agent.context import RunContext
 from app.config import settings
@@ -1279,6 +1281,11 @@ async def check(
     # `unchecked` and is counted as such, which is the whole difference between
     # a limit and a blind spot.
     judgeable = _judgeable(claims)
+    # Local addition: a judge of its own on Ollama gets the local GPU to itself
+    # for the check, and leaves it a minute after its last call.
+    if judgeable and ctx.judge is not None and ctx.checker() is ctx.judge and ctx.judge.provider == OLLAMA:
+        ctx.judge.keep_alive = "1m"
+        await ollama_make_room(ctx.judge.model)
     window = await catalog.window_of(ctx.checker())
     per_call, reply_tokens, evidence_chars = _plan_for_window(ctx, window)
     groups = _batches(judgeable, per_call=per_call)

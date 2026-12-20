@@ -492,8 +492,13 @@ async def rank(
 def _writer_thinking(ctx: RunContext) -> int | None:
     """The writer's thinking room: the preset's, except on a local model, which
     keeps the deployment-wide allowance. Its window is small, and uncapped
-    thinking would eat the room the answer and the evidence need."""
-    return None if ctx.llm.is_local else ctx.depth.reasoning_tokens
+    thinking would eat the room the answer and the evidence need.
+
+    Local addition: outside deep research a local writer (Qwen3.6 on pve2)
+    does not think at all; it costs latency and the answer is no better."""
+    if ctx.llm.is_local:
+        return None if ctx.depth.sub_questions > 0 else 0
+    return ctx.depth.reasoning_tokens
 
 
 async def write_answer(
